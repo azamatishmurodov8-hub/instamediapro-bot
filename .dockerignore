@@ -1,4 +1,6 @@
 node_modules
 tmp
+models
 .git
 .DS_Store
+*.png

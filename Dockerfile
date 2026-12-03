@@ -1,21 +1,35 @@
-FROM node:20-slim
+# Stage 1: Build static whisper-cli & fetch ggml-tiny model
+FROM debian:bookworm-slim AS whisper-builder
 
-# Install ffmpeg, curl, python3, python-is-python3, ca-certificates and yt-dlp
-RUN apt-get update && apt-get install -y ffmpeg curl python3 python-is-python3 ca-certificates && \
-    curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp && \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake git curl ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git /whisper && \
+    cd /whisper && \
+    cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=ON && \
+    cmake --build build --target whisper-cli -j$(nproc) && \
+    mkdir -p /models && \
+    curl -fSL --retry 3 https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin -o /models/ggml-tiny.bin
+
+# Stage 2: Production runtime on Node 24 Bookworm Slim
+FROM node:24-bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg curl python3 python-is-python3 ca-certificates libgomp1 && \
+    curl -fSL --retry 3 https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp && \
     chmod a+rx /usr/local/bin/yt-dlp && \
     rm -rf /var/lib/apt/lists/*
 
+COPY --from=whisper-builder /whisper/build/bin/whisper-cli /usr/local/bin/whisper-cli
+RUN chmod a+rx /usr/local/bin/whisper-cli
+
 WORKDIR /app
 
-# Copy package files
-COPY package*.json ./
-
-# Install dependencies
+COPY package.json ./
 RUN npm install --omit=dev
 
-# Copy project files
 COPY . .
+COPY --from=whisper-builder /models/ggml-tiny.bin /app/models/ggml-tiny.bin
 
-# Run bot
 CMD ["node", "index.js"]
