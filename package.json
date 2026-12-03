@@ -1,7 +1,7 @@
 {
   "name": "instagram_bot",
-  "version": "2.0.0",
-  "description": "InstaMediaPro Telegram Bot - Instagram Downloader, Music Search & AI Transcription",
+  "version": "3.0.0",
+  "description": "InstaMediaPro Telegram Bot v3.0 - Precision Multi-Source Music Engine, Shazam AI & Video Downloader",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"

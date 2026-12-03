@@ -4,3 +4,4 @@ models
 .git
 .DS_Store
 *.png
+.env
