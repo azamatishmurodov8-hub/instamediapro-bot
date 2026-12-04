@@ -866,67 +866,12 @@ async function searchYouTube(query, limit = 8) {
 }
 
 async function downloadTrackFromYt(url, outBase, meta = {}) {
-  // 1-urinish: yt-dlp + Node JS runtime + BgUtil HTTP PO-Token provider (127.0.0.1:4416)
-  const attemptArgsList = [
-    [
-      "--force-ipv4",
-      "--no-warnings",
-      "--no-playlist",
-      "--js-runtimes",
-      `node:${process.execPath}`,
-      "-f",
-      "ba[ext=m4a]/ba/b",
-      "-x",
-      "--audio-format",
-      "m4a",
-      "-o",
-      `${outBase}.%(ext)s`,
-      url,
-    ],
-    [
-      "--force-ipv4",
-      "--no-warnings",
-      "--no-playlist",
-      "--js-runtimes",
-      `node:${process.execPath}`,
-      "--extractor-args",
-      "youtube:player_client=tv,android_vr,mweb",
-      "-f",
-      "ba[ext=m4a]/ba/b",
-      "-x",
-      "--audio-format",
-      "m4a",
-      "-o",
-      `${outBase}.%(ext)s`,
-      url,
-    ],
-  ];
-
-  for (const args of attemptArgsList) {
-    const r = await runSpawn(YTDLP_BIN, args, 38000);
-    for (const ext of [".m4a", ".mp3", ".opus", ".webm"]) {
-      const f = `${outBase}${ext}`;
-      if (fs.existsSync(f) && fs.statSync(f).size > 70000) {
-        return {
-          path: f,
-          title: meta.title || "Musiqa",
-          author: meta.artist || "Artist",
-          duration: meta.duration || "",
-        };
-      }
-    }
-    if (!r.ok && r.stderr) {
-      const errLine = r.stderr.trim().split("\n").pop() || "";
-      if (errLine) console.warn("yt-dlp ogohlantirish:", errLine.slice(0, 180));
-    }
-  }
-
-  // 3-urinish: @distube/ytdl-core (15 soniya qat'iy timeout bilan)
+  // 1-urinish (ENG TEZKOR — ~2s): @distube/ytdl-core (Node 26 PO-Token bilan)
   try {
     const client = await getYtdl();
     const info = await Promise.race([
       client.getInfo(url),
-      new Promise((_, rej) => setTimeout(() => rej(new Error("ytdl getInfo timeout")), 12000)),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("ytdl getInfo timeout")), 10000)),
     ]);
     const m4a = info.formats.find((f) => f.itag === 140);
     const format =
@@ -945,7 +890,7 @@ async function downloadTrackFromYt(url, outBase, meta = {}) {
         const timer = setTimeout(() => {
           stream.destroy();
           reject(new Error("ytdl stream timeout"));
-        }, 18000);
+        }, 16000);
 
         if (isM4a) {
           const writer = fs.createWriteStream(outPath);
@@ -998,9 +943,65 @@ async function downloadTrackFromYt(url, outBase, meta = {}) {
           duration: formatDuration(info.videoDetails?.lengthSeconds) || meta.duration || "",
         };
       }
+      safeUnlink(outPath);
     }
-  } catch (e) {
+  } catch (_) {
     await resetYtdl();
+  }
+
+  // 2-urinish (ZAXIRA): yt-dlp + Node JS runtime + BgUtil HTTP PO-Token
+  const attemptArgsList = [
+    [
+      "--force-ipv4",
+      "--no-warnings",
+      "--no-playlist",
+      "--js-runtimes",
+      `node:${process.execPath}`,
+      "-f",
+      "ba[ext=m4a]/ba/b",
+      "-x",
+      "--audio-format",
+      "m4a",
+      "-o",
+      `${outBase}.%(ext)s`,
+      url,
+    ],
+    [
+      "--force-ipv4",
+      "--no-warnings",
+      "--no-playlist",
+      "--js-runtimes",
+      `node:${process.execPath}`,
+      "--extractor-args",
+      "youtube:player_client=tv,android_vr,mweb",
+      "-f",
+      "ba[ext=m4a]/ba/b",
+      "-x",
+      "--audio-format",
+      "m4a",
+      "-o",
+      `${outBase}.%(ext)s`,
+      url,
+    ],
+  ];
+
+  for (const args of attemptArgsList) {
+    const r = await runSpawn(YTDLP_BIN, args, 35000);
+    for (const ext of [".m4a", ".mp3", ".opus", ".webm"]) {
+      const f = `${outBase}${ext}`;
+      if (fs.existsSync(f) && fs.statSync(f).size > 70000) {
+        return {
+          path: f,
+          title: meta.title || "Musiqa",
+          author: meta.artist || "Artist",
+          duration: meta.duration || "",
+        };
+      }
+    }
+    if (!r.ok && r.stderr) {
+      const errLine = r.stderr.trim().split("\n").pop() || "";
+      if (errLine) console.warn("yt-dlp ogohlantirish:", errLine.slice(0, 180));
+    }
   }
 
   return null;
