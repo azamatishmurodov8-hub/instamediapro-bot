@@ -490,6 +490,28 @@ function mapSoundCloudTrack(t) {
   return mapped;
 }
 
+function isPlayableScTranscoding(x) {
+  if (!x || x.snipped) return false;
+  const proto = String(x.format?.protocol || "").toLowerCase();
+  const mime = String(x.format?.mime_type || "").toLowerCase();
+  const preset = String(x.preset || "").toLowerCase();
+  if (proto !== "progressive" && proto !== "hls") return false;
+  if (proto.includes("encrypt") || preset.includes("encrypt")) return false;
+  if (!mime || mime === "audio/mpegurl") return false;
+  return true;
+}
+
+function rankScTranscoding(x) {
+  const proto = String(x.format?.protocol || "").toLowerCase();
+  const mime = String(x.format?.mime_type || "").toLowerCase();
+  if (proto === "progressive" && mime.includes("mpeg")) return 1;
+  if (proto === "progressive") return 2;
+  if (proto === "hls" && mime.includes("mpeg")) return 3;
+  if (proto === "hls" && mime.includes("mp4")) return 4;
+  if (proto === "hls" && (mime.includes("ogg") || mime.includes("opus"))) return 5;
+  return 6;
+}
+
 async function searchSoundCloud(query, limit = 10) {
   for (let attempt = 0; attempt < 2; attempt++) {
     const cid = await getSoundCloudClientId(attempt === 1);
@@ -506,9 +528,7 @@ async function searchSoundCloud(query, limit = 10) {
         const durSec = (t.duration || 0) / 1000;
         if (durSec < 30 || durSec > 660) return false;
         if (t.policy === "SNIP" || t.policy === "BLOCK") return false;
-        const trans = (t.media?.transcodings || []).filter(
-          (x) => !x.snipped && x.format?.mime_type !== "audio/mpegurl"
-        );
+        const trans = (t.media?.transcodings || []).filter(isPlayableScTranscoding);
         return trans.length > 0;
       });
       return playable.slice(0, limit).map(mapSoundCloudTrack);
@@ -557,113 +577,135 @@ async function downloadSoundCloudTrack(track, outBase) {
     }
     if (!scTrack?.media?.transcodings?.length) return null;
 
-    const validTrans = scTrack.media.transcodings.filter(
-      (x) => !x.snipped && x.format?.mime_type !== "audio/mpegurl"
-    );
-    if (!validTrans.length) return null;
+    const orderedTrans = scTrack.media.transcodings
+      .filter(isPlayableScTranscoding)
+      .sort((a, b) => rankScTranscoding(a) - rankScTranscoding(b));
+    if (!orderedTrans.length) return null;
 
-    const chosen =
-      validTrans.find((x) => x.format?.protocol === "progressive" && x.format?.mime_type?.includes("mpeg")) ||
-      validTrans.find((x) => x.format?.protocol === "progressive") ||
-      validTrans.find((x) => x.preset === "aac_160k") ||
-      validTrans.find((x) => x.format?.mime_type?.includes("mp4")) ||
-      validTrans.find((x) => x.format?.mime_type?.includes("mpeg")) ||
-      validTrans[0];
+    let needAuthRetry = false;
 
-    try {
-      const sRes = await axios.get(chosen.url, {
-        params: { client_id: cid },
-        headers: { "User-Agent": UA_BROWSER },
-        timeout: 10000,
-      });
-      const streamUrl = sRes.data?.url;
-      if (!streamUrl) continue;
+    for (let tIdx = 0; tIdx < orderedTrans.length; tIdx++) {
+      const chosen = orderedTrans[tIdx];
+      const mime = String(chosen.format?.mime_type || "").toLowerCase();
+      const isMp3 = mime.includes("mpeg");
+      const isOggOpus = mime.includes("ogg") || mime.includes("opus");
+      const subBase = `${outBase}_${attempt}_${tIdx}`;
+      const outPath = isMp3 || isOggOpus ? `${subBase}.mp3` : `${subBase}.m4a`;
 
-      const isMp3 = chosen.format?.mime_type?.includes("mpeg");
-      const outPath = isMp3 ? `${outBase}.mp3` : `${outBase}.m4a`;
-
-      if (chosen.format?.protocol === "progressive") {
-        const dl = await axios.get(streamUrl, {
-          headers: { "User-Agent": UA_BROWSER },
-          responseType: "arraybuffer",
-          timeout: 30000,
-        });
-        fs.writeFileSync(outPath, Buffer.from(dl.data));
-      } else {
-        const m3u8Res = await axios.get(streamUrl, {
+      try {
+        const sRes = await axios.get(chosen.url, {
+          params: { client_id: cid },
           headers: { "User-Agent": UA_BROWSER },
           timeout: 10000,
         });
-        const lines = String(m3u8Res.data)
-          .split("\n")
-          .map((l) => l.trim())
-          .filter(Boolean);
+        const streamUrl = sRes.data?.url;
+        if (!streamUrl) continue;
 
-        const segUrls = [];
-        for (const line of lines) {
-          const mapMatch = line.match(/#EXT-X-MAP:URI="([^"]+)"/);
-          if (mapMatch) segUrls.push(mapMatch[1]);
-          else if (!line.startsWith("#")) segUrls.push(line);
-        }
-        if (!segUrls.length) continue;
-
-        const buffers = new Array(segUrls.length);
-        let idx = 0;
-        const workerCount = Math.min(12, segUrls.length);
-        await Promise.all(
-          Array.from({ length: workerCount }, async () => {
-            while (idx < segUrls.length) {
-              const current = idx++;
-              const segRes = await axios.get(segUrls[current], {
-                headers: { "User-Agent": UA_BROWSER },
-                responseType: "arraybuffer",
-                timeout: 15000,
-              });
-              buffers[current] = Buffer.from(segRes.data);
-            }
-          })
-        );
-
-        const rawPath = `${outBase}.raw`;
-        fs.writeFileSync(rawPath, Buffer.concat(buffers));
-
-        const remuxArgs = isMp3
-          ? ["-i", rawPath, "-vn", "-c:a", "copy", outPath, "-y"]
-          : ["-i", rawPath, "-vn", "-c:a", "copy", "-movflags", "+faststart", outPath, "-y"];
-        const r = await runSpawn(FFMPEG_BIN, remuxArgs, 25000);
-
-        if (!r.ok || !fs.existsSync(outPath) || fs.statSync(outPath).size < 50000) {
-          const mp3Fallback = `${outBase}.mp3`;
-          await runSpawn(
-            FFMPEG_BIN,
-            ["-i", rawPath, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", mp3Fallback, "-y"],
-            30000
-          );
-          safeUnlink(rawPath);
-          if (fs.existsSync(mp3Fallback) && fs.statSync(mp3Fallback).size > 50000) {
-            return {
-              path: mp3Fallback,
-              title: track.title,
-              author: track.artist,
-              duration: track.duration,
-            };
+        if (chosen.format?.protocol === "progressive") {
+          const dl = await axios.get(streamUrl, {
+            headers: { "User-Agent": UA_BROWSER },
+            responseType: "arraybuffer",
+            timeout: 30000,
+          });
+          fs.writeFileSync(outPath, Buffer.from(dl.data));
+        } else {
+          const m3u8Res = await axios.get(streamUrl, {
+            headers: { "User-Agent": UA_BROWSER },
+            timeout: 10000,
+          });
+          const m3u8Text = String(m3u8Res.data || "");
+          // Shifrlangan DRM (#EXT-X-KEY) oqimlarni darhol o'tkazib yuboramiz!
+          if (m3u8Text.includes("#EXT-X-KEY")) {
+            continue;
           }
-        }
-        safeUnlink(rawPath);
-      }
 
-      if (fs.existsSync(outPath) && fs.statSync(outPath).size > 50000) {
-        return {
-          path: outPath,
-          title: track.title,
-          author: track.artist,
-          duration: track.duration,
-        };
+          const lines = m3u8Text
+            .split("\n")
+            .map((l) => l.trim())
+            .filter(Boolean);
+
+          const segUrls = [];
+          for (const line of lines) {
+            const mapMatch = line.match(/#EXT-X-MAP:URI="([^"]+)"/);
+            if (mapMatch) segUrls.push(mapMatch[1]);
+            else if (!line.startsWith("#")) segUrls.push(line);
+          }
+          if (!segUrls.length) continue;
+
+          const buffers = new Array(segUrls.length);
+          let idx = 0;
+          const workerCount = Math.min(12, segUrls.length);
+          await Promise.all(
+            Array.from({ length: workerCount }, async () => {
+              while (idx < segUrls.length) {
+                const current = idx++;
+                const segRes = await axios.get(segUrls[current], {
+                  headers: { "User-Agent": UA_BROWSER },
+                  responseType: "arraybuffer",
+                  timeout: 15000,
+                });
+                buffers[current] = Buffer.from(segRes.data);
+              }
+            })
+          );
+
+          const rawExt = isOggOpus ? ".ogg" : isMp3 ? ".mp3.raw" : ".m4a.raw";
+          const rawPath = `${subBase}${rawExt}`;
+          fs.writeFileSync(rawPath, Buffer.concat(buffers));
+
+          if (isOggOpus) {
+            await runSpawn(
+              FFMPEG_BIN,
+              ["-i", rawPath, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", outPath, "-y"],
+              30000
+            );
+          } else {
+            const remuxArgs = isMp3
+              ? ["-i", rawPath, "-vn", "-c:a", "copy", outPath, "-y"]
+              : ["-i", rawPath, "-vn", "-c:a", "copy", "-movflags", "+faststart", outPath, "-y"];
+            const r = await runSpawn(FFMPEG_BIN, remuxArgs, 25000);
+            if (!r.ok || !fs.existsSync(outPath) || fs.statSync(outPath).size < 50000) {
+              const mp3Fallback = `${subBase}_re.mp3`;
+              await runSpawn(
+                FFMPEG_BIN,
+                ["-i", rawPath, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", mp3Fallback, "-y"],
+                30000
+              );
+              safeUnlink(rawPath);
+              if (fs.existsSync(mp3Fallback) && fs.statSync(mp3Fallback).size > 50000) {
+                safeUnlink(outPath);
+                return {
+                  path: mp3Fallback,
+                  title: track.title,
+                  author: track.artist,
+                  duration: track.duration,
+                };
+              }
+            }
+          }
+          safeUnlink(rawPath);
+        }
+
+        if (fs.existsSync(outPath) && fs.statSync(outPath).size > 50000) {
+          return {
+            path: outPath,
+            title: track.title,
+            author: track.artist,
+            duration: track.duration,
+          };
+        }
+        safeUnlink(outPath);
+      } catch (e) {
+        safeUnlink(outPath);
+        const status = e.response?.status;
+        if ((status === 401 || status === 403) && attempt === 0) {
+          needAuthRetry = true;
+          break;
+        }
       }
-    } catch (e) {
-      const status = e.response?.status;
-      if ((status === 401 || status === 403) && attempt === 0) continue;
     }
+
+    if (needAuthRetry) continue;
   }
   return null;
 }
@@ -827,6 +869,7 @@ async function downloadTrackFromYt(url, outBase, meta = {}) {
   // 1-urinish: yt-dlp + Node JS runtime + BgUtil HTTP PO-Token provider (127.0.0.1:4416)
   const attemptArgsList = [
     [
+      "--force-ipv4",
       "--no-warnings",
       "--no-playlist",
       "--js-runtimes",
@@ -841,6 +884,7 @@ async function downloadTrackFromYt(url, outBase, meta = {}) {
       url,
     ],
     [
+      "--force-ipv4",
       "--no-warnings",
       "--no-playlist",
       "--js-runtimes",
@@ -859,7 +903,7 @@ async function downloadTrackFromYt(url, outBase, meta = {}) {
   ];
 
   for (const args of attemptArgsList) {
-    await runSpawn(YTDLP_BIN, args, 38000);
+    const r = await runSpawn(YTDLP_BIN, args, 38000);
     for (const ext of [".m4a", ".mp3", ".opus", ".webm"]) {
       const f = `${outBase}${ext}`;
       if (fs.existsSync(f) && fs.statSync(f).size > 70000) {
@@ -870,6 +914,10 @@ async function downloadTrackFromYt(url, outBase, meta = {}) {
           duration: meta.duration || "",
         };
       }
+    }
+    if (!r.ok && r.stderr) {
+      const errLine = r.stderr.trim().split("\n").pop() || "";
+      if (errLine) console.warn("yt-dlp ogohlantirish:", errLine.slice(0, 180));
     }
   }
 
